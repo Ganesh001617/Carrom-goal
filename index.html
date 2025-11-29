@@ -1,0 +1,475 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <title>Carrom Mini</title>
+  <meta name="viewport" content="width=device-width,initial-scale=1" />
+  <style>
+    :root {
+      --board: #f4e3c3;
+      --line: #9c6a37;
+      --pocket: #222;
+      --striker: #ff7f0e;
+      --white: #f9f9f9;
+      --black: #333;
+      --queen: #d61f26;
+      --hud: #0f172a;
+      --accents: #475569;
+    }
+    html, body {
+      margin: 0;
+      height: 100%;
+      background: #101418;
+      font-family: system-ui, -apple-system, Segoe UI, Roboto, "Helvetica Neue", Arial, sans-serif;
+      color: #e5e7eb;
+      display: grid;
+      place-items: center;
+    }
+    .wrap {
+      display: grid;
+      gap: 12px;
+      width: min(95vw, 820px);
+    }
+    canvas {
+      width: 100%;
+      aspect-ratio: 1 / 1;
+      background: var(--board);
+      border-radius: 12px;
+      box-shadow: 0 10px 30px rgba(0,0,0,0.35), inset 0 0 0 8px #caa574;
+    }
+    .hud {
+      display: grid;
+      grid-template-columns: 1fr auto auto;
+      gap: 12px;
+      align-items: center;
+      background: #0b1220;
+      padding: 10px 12px;
+      border-radius: 10px;
+      border: 1px solid #182236;
+    }
+    .hud .group { display: flex; gap: 16px; flex-wrap: wrap; }
+    .pill {
+      background: #121a2a;
+      border: 1px solid #1e2a44;
+      padding: 8px 12px;
+      border-radius: 999px;
+      font-weight: 600;
+      color: #cbd5e1;
+    }
+    button {
+      all: unset;
+      background: #1f2937;
+      color: #fff;
+      padding: 8px 12px;
+      border-radius: 8px;
+      cursor: pointer;
+      border: 1px solid #374151;
+      transition: transform 0.06s ease, background 0.2s ease;
+    }
+    button:hover { background: #334155; }
+    button:active { transform: scale(0.98); }
+    .note {
+      font-size: 13px;
+      color: #94a3b8;
+    }
+  </style>
+</head>
+<body>
+  <div class="wrap">
+    <div class="hud">
+      <div class="group">
+        <div class="pill">Score: <span id="score">0</span></div>
+        <div class="pill">Turn: <span id="turn">Ready</span></div>
+        <div class="pill">Message: <span id="msg">Aim, drag back, release.</span></div>
+      </div>
+      <button id="reset">Reset board</button>
+      <div class="note">Queen is worth 15. Striker foul: -5.</div>
+    </div>
+    <canvas id="game" width="800" height="800"></canvas>
+  </div>
+
+  <script>
+    // --- Config ---
+    const W = 800, H = 800;
+    const BOARD_MARGIN = 60;
+    const POCKET_RADIUS = 24;
+    const STRIKER_RADIUS = 16;
+    const COIN_RADIUS = 12;
+
+    const FRICTION = 0.992;        // global slow-down
+    const MIN_SPEED = 0.05;        // stop threshold
+    const BOUNCE_LOSS = 0.97;      // wall energy loss
+    const COLLISION_LOSS = 0.98;   // coin collision loss
+    const MAX_FORCE = 16;          // cap on shot power
+    const STRIKE_ZONE_Y = H - BOARD_MARGIN - 60;
+    const STRIKE_LEFT = BOARD_MARGIN + 80;
+    const STRIKE_RIGHT = W - BOARD_MARGIN - 80;
+
+    // --- Canvas ---
+    const canvas = document.getElementById('game');
+    const ctx = canvas.getContext('2d');
+
+    // --- HUD ---
+    const scoreEl = document.getElementById('score');
+    const turnEl = document.getElementById('turn');
+    const msgEl = document.getElementById('msg');
+    const resetBtn = document.getElementById('reset');
+
+    // --- State ---
+    let objects = [];
+    let striker = null;
+    let score = 0;
+    let aiming = false;
+    let aimStart = null;
+    let shotVector = { x: 0, y: 0 };
+    let anyMoving = false;
+
+    // Utility
+    const clamp = (v, a, b) => Math.max(a, Math.min(b, v));
+    const dist2 = (a, b) => (a.x - b.x) ** 2 + (a.y - b.y) ** 2;
+    const length = (v) => Math.hypot(v.x, v.y);
+    const normalize = (v) => {
+      const l = length(v) || 1;
+      return { x: v.x / l, y: v.y / l };
+    };
+
+    // --- Setup ---
+    function resetBoard() {
+      objects = [];
+      score = 0;
+      striker = {
+        type: 'striker',
+        x: (STRIKE_LEFT + STRIKE_RIGHT) / 2,
+        y: STRIKE_ZONE_Y,
+        r: STRIKER_RADIUS,
+        color: '#ff7f0e',
+        vx: 0, vy: 0,
+        alive: true
+      };
+
+      // Coins: whites and blacks around center + queen
+      const center = { x: W / 2, y: H / 2 };
+      const placements = [
+        { dx: 0, dy: 0, type: 'queen', color: '#d61f26' },
+        { dx: 28, dy: 0, type: 'white', color: '#f9f9f9' },
+        { dx: -28, dy: 0, type: 'black', color: '#333333' },
+        { dx: 0, dy: 28, type: 'white', color: '#f9f9f9' },
+        { dx: 0, dy: -28, type: 'black', color: '#333333' },
+        { dx: 20, dy: 20, type: 'white', color: '#f9f9f9' },
+        { dx: -20, dy: -20, type: 'black', color: '#333333' },
+        { dx: 20, dy: -20, type: 'white', color: '#f9f9f9' },
+        { dx: -20, dy: 20, type: 'black', color: '#333333' }
+      ];
+      for (const p of placements) {
+        objects.push({
+          type: p.type,
+          x: center.x + p.dx,
+          y: center.y + p.dy,
+          r: COIN_RADIUS,
+          color: p.color,
+          vx: 0, vy: 0,
+          alive: true
+        });
+      }
+
+      aiming = false;
+      aimStart = null;
+      shotVector = { x: 0, y: 0 };
+      anyMoving = false;
+      updateHUD('Ready', 'Aim, drag back, release.');
+    }
+
+    function updateHUD(turn, msg) {
+      scoreEl.textContent = score;
+      turnEl.textContent = turn;
+      if (msg) msgEl.textContent = msg;
+    }
+
+    resetBtn.addEventListener('click', resetBoard);
+
+    // --- Drawing ---
+    function drawBoard() {
+      ctx.clearRect(0, 0, W, H);
+
+      // Outer border
+      ctx.fillStyle = '#f4e3c3';
+      ctx.fillRect(0, 0, W, H);
+
+      // Inner play area
+      ctx.strokeStyle = '#9c6a37';
+      ctx.lineWidth = 8;
+      ctx.strokeRect(BOARD_MARGIN, BOARD_MARGIN, W - BOARD_MARGIN * 2, H - BOARD_MARGIN * 2);
+
+      // Pockets
+      const pockets = [
+        { x: BOARD_MARGIN, y: BOARD_MARGIN },
+        { x: W - BOARD_MARGIN, y: BOARD_MARGIN },
+        { x: BOARD_MARGIN, y: H - BOARD_MARGIN },
+        { x: W - BOARD_MARGIN, y: H - BOARD_MARGIN }
+      ];
+      ctx.fillStyle = '#222';
+      for (const p of pockets) {
+        ctx.beginPath();
+        ctx.arc(p.x, p.y, POCKET_RADIUS, 0, Math.PI * 2);
+        ctx.fill();
+      }
+
+      // Strike zone guide
+      ctx.strokeStyle = '#caa574';
+      ctx.lineWidth = 2;
+      ctx.beginPath();
+      ctx.moveTo(STRIKE_LEFT, STRIKE_ZONE_Y);
+      ctx.lineTo(STRIKE_RIGHT, STRIKE_ZONE_Y);
+      ctx.stroke();
+    }
+
+    function drawPieces() {
+      for (const o of objects) {
+        if (!o.alive) continue;
+        ctx.beginPath();
+        ctx.arc(o.x, o.y, o.r, 0, Math.PI * 2);
+        ctx.fillStyle = o.color;
+        ctx.fill();
+        // subtle outline
+        ctx.strokeStyle = '#00000025';
+        ctx.lineWidth = 1;
+        ctx.stroke();
+
+        // Queen crown
+        if (o.type === 'queen') {
+          ctx.fillStyle = '#ffd166';
+          ctx.beginPath();
+          ctx.arc(o.x, o.y, 3, 0, Math.PI * 2);
+          ctx.fill();
+        }
+      }
+
+      // Striker
+      if (striker.alive) {
+        ctx.beginPath();
+        ctx.arc(striker.x, striker.y, striker.r, 0, Math.PI * 2);
+        ctx.fillStyle = striker.color;
+        ctx.fill();
+        ctx.strokeStyle = '#00000030';
+        ctx.stroke();
+
+        // Aim line when dragging
+        if (aiming && aimStart) {
+          ctx.strokeStyle = '#374151';
+          ctx.lineWidth = 2;
+          ctx.beginPath();
+          ctx.moveTo(striker.x, striker.y);
+          ctx.lineTo(striker.x + shotVector.x * 3, striker.y + shotVector.y * 3);
+          ctx.stroke();
+
+          // Power indicator
+          const pow = length(shotVector);
+          ctx.fillStyle = '#334155';
+          ctx.fillRect(BOARD_MARGIN + 10, H - BOARD_MARGIN - 30, 200, 8);
+          ctx.fillStyle = '#22c55e';
+          const pct = clamp(pow / MAX_FORCE, 0, 1);
+          ctx.fillRect(BOARD_MARGIN + 10, H - BOARD_MARGIN - 30, 200 * pct, 8);
+        }
+      }
+    }
+
+    // --- Physics ---
+    function applyFriction(o) {
+      o.vx *= FRICTION;
+      o.vy *= FRICTION;
+      if (Math.hypot(o.vx, o.vy) < MIN_SPEED) { o.vx = 0; o.vy = 0; }
+    }
+
+    function move(o) {
+      o.x += o.vx;
+      o.y += o.vy;
+    }
+
+    function wallBounce(o) {
+      const left = BOARD_MARGIN + POCKET_RADIUS * 0.4;
+      const right = W - BOARD_MARGIN - POCKET_RADIUS * 0.4;
+      const top = BOARD_MARGIN + POCKET_RADIUS * 0.4;
+      const bottom = H - BOARD_MARGIN - POCKET_RADIUS * 0.4;
+      if (o.x - o.r < left) { o.x = left + o.r; o.vx = -o.vx * BOUNCE_LOSS; }
+      if (o.x + o.r > right) { o.x = right - o.r; o.vx = -o.vx * BOUNCE_LOSS; }
+      if (o.y - o.r < top) { o.y = top + o.r; o.vy = -o.vy * BOUNCE_LOSS; }
+      if (o.y + o.r > bottom) { o.y = bottom - o.r; o.vy = -o.vy * BOUNCE_LOSS; }
+    }
+
+    function collide(a, b) {
+      const dx = b.x - a.x;
+      const dy = b.y - a.y;
+      const d = Math.hypot(dx, dy);
+      const minDist = a.r + b.r;
+      if (d === 0 || d > minDist) return;
+
+      const nx = dx / d, ny = dy / d; // normal
+      const p = 2 * (a.vx * nx + a.vy * ny - b.vx * nx - b.vy * ny) / 2;
+      const rvx = p * nx, rvy = p * ny;
+
+      a.vx -= rvx;
+      a.vy -= rvy;
+      b.vx += rvx;
+      b.vy += rvy;
+
+      a.vx *= COLLISION_LOSS;
+      a.vy *= COLLISION_LOSS;
+      b.vx *= COLLISION_LOSS;
+      b.vy *= COLLISION_LOSS;
+
+      // positional correction to prevent sticking
+      const overlap = minDist - d + 0.5;
+      a.x -= nx * overlap / 2;
+      a.y -= ny * overlap / 2;
+      b.x += nx * overlap / 2;
+      b.y += ny * overlap / 2;
+    }
+
+    function inPocket(o) {
+      const pockets = [
+        { x: BOARD_MARGIN, y: BOARD_MARGIN },
+        { x: W - BOARD_MARGIN, y: BOARD_MARGIN },
+        { x: BOARD_MARGIN, y: H - BOARD_MARGIN },
+        { x: W - BOARD_MARGIN, y: H - BOARD_MARGIN }
+      ];
+      for (const p of pockets) {
+        const d = Math.hypot(o.x - p.x, o.y - p.y);
+        if (d < POCKET_RADIUS - 2) return true;
+      }
+      return false;
+    }
+
+    function handlePocket(o) {
+      if (!o.alive) return;
+      if (inPocket(o)) {
+        o.alive = false;
+        o.vx = o.vy = 0;
+        if (o.type === 'striker') {
+          score -= 5;
+          updateHUD('Foul', 'Striker pocketed: -5 points. Resetting striker.');
+          // reset striker next turn
+          setTimeout(() => {
+            striker.alive = true;
+            striker.x = clamp((STRIKE_LEFT + STRIKE_RIGHT) / 2, STRIKE_LEFT, STRIKE_RIGHT);
+            striker.y = STRIKE_ZONE_Y;
+            striker.vx = striker.vy = 0;
+            updateHUD('Ready', 'Aim, drag back, release.');
+          }, 600);
+        } else if (o.type === 'queen') {
+          score += 15;
+          updateHUD('Scored', 'Queen pocketed: +15.');
+        } else if (o.type === 'white') {
+          score += 10;
+          updateHUD('Scored', 'White pocketed: +10.');
+        } else if (o.type === 'black') {
+          score += 5;
+          updateHUD('Scored', 'Black pocketed: +5.');
+        }
+      }
+    }
+
+    // --- Input ---
+    function withinStriker(x, y) {
+      return Math.hypot(x - striker.x, y - striker.y) <= striker.r + 8;
+    }
+
+    function pointerPos(e) {
+      const rect = canvas.getBoundingClientRect();
+      const x = (e.touches ? e.touches[0].clientX : e.clientX) - rect.left;
+      const y = (e.touches ? e.touches[0].clientY : e.clientY) - rect.top;
+      return { x: x * (canvas.width / rect.width), y: y * (canvas.height / rect.height) };
+    }
+
+    function onDown(e) {
+      if (!striker.alive) return;
+      const p = pointerPos(e);
+      if (!anyMoving && withinStriker(p.x, p.y)) {
+        aiming = true;
+        aimStart = { x: p.x, y: p.y };
+        shotVector = { x: 0, y: 0 };
+        updateHUD('Aiming', 'Drag backward to set power and direction.');
+      }
+      e.preventDefault();
+    }
+
+    function onMove(e) {
+      if (!aiming) return;
+      const p = pointerPos(e);
+      const dx = aimStart.x - p.x;
+      const dy = aimStart.y - p.y;
+      const v = { x: dx, y: dy }; // backward drag vector
+      const l = clamp(length(v), 0, MAX_FORCE);
+      const dir = normalize(v);
+      shotVector = { x: dir.x * l, y: dir.y * l };
+      e.preventDefault();
+    }
+
+    function onUp(e) {
+      if (!aiming) return;
+      aiming = false;
+      // shoot opposite of aim line: striker velocity equals shotVector
+      striker.vx = shotVector.x;
+      striker.vy = shotVector.y;
+      aimStart = null;
+      shotVector = { x: 0, y: 0 };
+      updateHUD('Shot', 'Release executed.');
+      e.preventDefault();
+    }
+
+    canvas.addEventListener('mousedown', onDown);
+    canvas.addEventListener('mousemove', onMove);
+    window.addEventListener('mouseup', onUp);
+    canvas.addEventListener('touchstart', onDown, { passive: false });
+    canvas.addEventListener('touchmove', onMove, { passive: false });
+    window.addEventListener('touchend', onUp);
+
+    // Allow horizontal reposition of striker within strike zone when idle
+    canvas.addEventListener('mousemove', (e) => {
+      if (aiming || anyMoving || !striker.alive) return;
+      const p = pointerPos(e);
+      // Only allow moving along strike line
+      striker.x = clamp(p.x, STRIKE_LEFT, STRIKE_RIGHT);
+      striker.y = STRIKE_ZONE_Y;
+    });
+
+    // --- Main loop ---
+    function tick() {
+      drawBoard();
+
+      // Physics update
+      anyMoving = false;
+
+      // Move striker + coins
+      const movers = [striker, ...objects];
+      for (const o of movers) {
+        if (!o || !o.alive) continue;
+        applyFriction(o);
+        move(o);
+        wallBounce(o);
+        handlePocket(o);
+        if (Math.abs(o.vx) > MIN_SPEED || Math.abs(o.vy) > MIN_SPEED) anyMoving = true;
+      }
+
+      // Collisions (striker with coins, and coin-coin)
+      const activeCoins = objects.filter(o => o.alive);
+      for (const c of activeCoins) {
+        if (striker.alive) collide(striker, c);
+      }
+      for (let i = 0; i < activeCoins.length; i++) {
+        for (let j = i + 1; j < activeCoins.length; j++) {
+          collide(activeCoins[i], activeCoins[j]);
+        }
+      }
+
+      // Render
+      drawPieces();
+
+      requestAnimationFrame(tick);
+    }
+
+    // Init
+    resetBoard();
+    tick();
+  </script>
+</body>
+</html>
